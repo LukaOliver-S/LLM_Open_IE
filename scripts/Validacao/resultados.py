@@ -372,6 +372,8 @@ class RelatorioAvaliacao:
     n_erros_parsing: int
     n_pred_sem_match: int
     n_gold_sem_cobertura: int
+    n_registros_duplicados: int = 0
+    n_triplas_sem_match: int = 0
 
 def avaliar_par(caminho_gold: str, caminho_pred: str, limiar_lexical: float = 0.5) -> RelatorioAvaliacao:
     """Avalia um único arquivo de predições contra o gold, casando cada
@@ -396,10 +398,23 @@ def avaliar_par(caminho_gold: str, caminho_pred: str, limiar_lexical: float = 0.
             nome_modelo, len(golds), len(preds),
         )
 
-    gold_por_sentenca: Dict[str, Any] = {
-        _normalizar_sentenca(g.get("sentence", "") if isinstance(g, dict) else ""): g
-        for g in golds
-    }
+    # Política de pontuação (ver tests/test_politica_pontuacao.py):
+    #  1. Sentença duplicada no GOLD: erro, porque o casamento é pelo texto e uma duplicata sobrescreveria triplas.
+    #  2. Registro de predição cuja sentença NÃO casa com o gold: as triplas dele contam como falsos positivos
+    #     (e a sentença do gold correspondente cai como não coberta, penalizando o recall).
+    #  3. Registro DUPLICADO de uma sentença já pontuada: só vale o primeiro, e a contagem vai para
+    #     n_registros_duplicados. Uma resposta com duplicatas deve ser tratada como inválida nas comparações.
+    gold_por_sentenca: Dict[str, Any] = {}
+    for g in golds:
+        k_gold = _normalizar_sentenca(g.get("sentence", "") if isinstance(g, dict) else "")
+        if not k_gold:
+            continue
+        if k_gold in gold_por_sentenca:
+            raise ValueError(
+                f"Gold com sentença duplicada em '{caminho_gold}': '{k_gold[:80]}'. "
+                "O casamento é feito pelo texto da sentença, então uma duplicata sobrescreveria triplas. Corrija o gold."
+            )
+        gold_por_sentenca[k_gold] = g
 
     matcher_lex = LexicalMatcher(limiar=limiar_lexical)
     matcher_ex = ExactMatcher()
@@ -407,26 +422,39 @@ def avaliar_par(caminho_gold: str, caminho_pred: str, limiar_lexical: float = 0.
 
     pareadas: set = set()
     n_pred_sem_match = 0
+    n_triplas_sem_match = 0
+    n_registros_duplicados = 0
 
     for i, item_pred in enumerate(preds):
         chave = _normalizar_sentenca(item_pred.get("sentence", "") if isinstance(item_pred, dict) else "")
-        item_gold = gold_por_sentenca.get(chave)
+        try:
+            pred_triplas = extrair_triplas(item_pred)
+        except Exception as e:
+            log.error("[%s] Falha ao extrair triplas na predição #%d: %s", nome_modelo, i, e)
+            continue
 
+        item_gold = gold_por_sentenca.get(chave)
         if item_gold is None:
             n_pred_sem_match += 1
+            n_triplas_sem_match += len(pred_triplas)
+            c_lex.fp += len(pred_triplas)
+            c_ex.fp += len(pred_triplas)
             log.warning(
-                "[%s] Sentença da predição #%d não encontrada no gold: '%.80s...'",
+                "[%s] Sentença da predição #%d não encontrada no gold (%d triplas contadas como falsos positivos): '%.80s...'",
+                nome_modelo, i, len(pred_triplas), chave,
+            )
+            continue
+
+        if chave in pareadas:
+            n_registros_duplicados += 1
+            log.warning(
+                "[%s] Registro duplicado da predição #%d ignorado (vale só o primeiro): '%.80s...'",
                 nome_modelo, i, chave,
             )
             continue
 
         pareadas.add(chave)
-        try:
-            gold_triplas = extrair_triplas(item_gold)
-            pred_triplas = extrair_triplas(item_pred)
-        except Exception as e:
-            log.error("[%s] Falha ao extrair triplas na predição #%d: %s", nome_modelo, i, e)
-            continue
+        gold_triplas = extrair_triplas(item_gold)
 
         r_lex = comparar_triplas(gold_triplas, pred_triplas, matcher_lex)
         r_ex = comparar_triplas(gold_triplas, pred_triplas, matcher_ex)
@@ -445,11 +473,11 @@ def avaliar_par(caminho_gold: str, caminho_pred: str, limiar_lexical: float = 0.
         c_lex.fn += len(gold_triplas)
         c_ex.fn += len(gold_triplas)
 
-    if n_pred_sem_match or n_gold_sem_cobertura:
+    if n_pred_sem_match or n_gold_sem_cobertura or n_registros_duplicados:
         log.warning(
-            "[%s] %d sentenças da predição não casaram com o gold; "
-            "%d sentenças do gold nunca foram cobertas por nenhuma predição.",
-            nome_modelo, n_pred_sem_match, n_gold_sem_cobertura,
+            "[%s] %d sentenças da predição não casaram com o gold (%d triplas contadas como falsos positivos); "
+            "%d sentenças do gold nunca foram cobertas por nenhuma predição; %d registros duplicados ignorados.",
+            nome_modelo, n_pred_sem_match, n_triplas_sem_match, n_gold_sem_cobertura, n_registros_duplicados,
         )
 
     return RelatorioAvaliacao(
@@ -465,6 +493,8 @@ def avaliar_par(caminho_gold: str, caminho_pred: str, limiar_lexical: float = 0.
         n_erros_parsing=len(res_pred.erros),
         n_pred_sem_match=n_pred_sem_match,
         n_gold_sem_cobertura=n_gold_sem_cobertura,
+        n_registros_duplicados=n_registros_duplicados,
+        n_triplas_sem_match=n_triplas_sem_match,
     )
 
 def _worker(args: Tuple[str, str, float]) -> RelatorioAvaliacao:
@@ -478,7 +508,8 @@ def _worker(args: Tuple[str, str, float]) -> RelatorioAvaliacao:
 # --------------------------------------------------------------------------- #
 
 def avaliar_diretorio(
-    caminho_gold: str, diretorio_pred: str, workers: int = 4, limiar_lexical: float = 0.5
+    caminho_gold: str, diretorio_pred: str, workers: int = 4, limiar_lexical: float = 0.5,
+    falhas: "List[Tuple[str, str]] | None" = None,
 ) -> "pandas.DataFrame":
     """Avalia todos os `.jsonl` de um diretório em paralelo e devolve um
     DataFrame comparativo (uma linha por modelo), ordenado por F1 lexical.
@@ -501,6 +532,8 @@ def avaliar_diretorio(
                 log.info("Concluído: %s", Path(caminho).name)
             except Exception as e:
                 log.error("Falha ao avaliar '%s': %s", caminho, e)
+                if falhas is not None:
+                    falhas.append((caminho, str(e)))
 
     df = pd.DataFrame([r.__dict__ for r in relatorios])
     return df.sort_values("f1_lexical", ascending=False).reset_index(drop=True)
@@ -580,6 +613,7 @@ def rodar_modo_padrao(corpus: str = CORPUS_PADRAO, workers: int = 4, limiar_lexi
         log.error("Nenhuma pasta '*_batches' encontrada em %s.", raiz_respostas)
         sys.exit(1)
 
+    falhas_totais: List[Tuple[str, str]] = []
     for lote in lotes:
         pastas = sorted(p for p in lote.iterdir() if p.is_dir() and p.name.startswith(PREFIXO_PASTAS_PADRAO))
         if not pastas:
@@ -592,15 +626,22 @@ def rodar_modo_padrao(corpus: str = CORPUS_PADRAO, workers: int = 4, limiar_lexi
         for pasta in pastas:
             log.info("=== [%s] Avaliando pasta: %s/%s ===", corpus, lote.name, pasta.name)
             try:
-                df = avaliar_diretorio(gold, str(pasta), workers=workers, limiar_lexical=limiar_lexical)
+                df = avaliar_diretorio(gold, str(pasta), workers=workers, limiar_lexical=limiar_lexical, falhas=falhas_totais)
             except Exception as e:
                 log.error("Falha ao avaliar a pasta '%s/%s': %s", lote.name, pasta.name, e)
+                falhas_totais.append((f"{lote.name}/{pasta.name}", str(e)))
                 continue
             print(f"\n--- [{corpus}] {lote.name}/{pasta.name} ---")
             print(df.to_string(index=False))
             saida = pasta_saida / f"resultados_{pasta.name.replace(' ', '_')}.csv"
             df.to_csv(saida, index=False)
             log.info("Relatório salvo em %s\n", saida)
+
+    if falhas_totais:
+        log.error("%d avaliação(ões) falharam; os CSVs gerados NÃO incluem esses modelos ou pastas:", len(falhas_totais))
+        for caminho, erro in falhas_totais:
+            log.error("  - %s: %s", caminho, erro)
+        sys.exit(1)
 
 # --------------------------------------------------------------------------- #
 # CLI
@@ -625,11 +666,15 @@ def main():
 
     gold = args.gold or resolver_corpus(args.corpus)["gold"]
     if args.pred_dir:
-        df = avaliar_diretorio(gold, args.pred_dir, workers=args.workers, limiar_lexical=args.limiar)
+        falhas_dir: List[Tuple[str, str]] = []
+        df = avaliar_diretorio(gold, args.pred_dir, workers=args.workers, limiar_lexical=args.limiar, falhas=falhas_dir)
         print("\n" + df.to_string(index=False))
         if args.output:
             df.to_csv(args.output, index=False)
             log.info("Relatório salvo em %s", args.output)
+        if falhas_dir:
+            log.error("%d avaliação(ões) falharam: %s", len(falhas_dir), falhas_dir)
+            sys.exit(1)
     elif args.pred:
         r = avaliar_par(gold, args.pred, limiar_lexical=args.limiar)
         print("\n" + "=" * 42)

@@ -41,6 +41,9 @@ VAL = RAIZ / "scripts" / "Validacao"
 TAREFAS_CARB = ["abstractive", "dpto", "oiec", "ptoiedp", "semregras", "regrasbia", "regrasbiacompleto", "oiecsimples"]
 
 falhas: list[str] = []
+falhas_obrigatorias: list[str] = []
+# Etapas só de gráfico ou diagnóstico não impedem a exportação. Todas as outras são obrigatórias.
+NAO_OBRIGATORIAS = ("grafico", "gerar_graficos", "graficos_resumo", "comparação_batches")
 
 
 def rodar(rotulo: str, args: list[str]) -> bool:
@@ -51,6 +54,8 @@ def rodar(rotulo: str, args: list[str]) -> bool:
     print(f"<<< {'ok' if ok else 'FALHOU (código ' + str(r.returncode) + ')'} em {time.time() - t0:.0f}s", flush=True)
     if not ok:
         falhas.append(rotulo)
+        if not any(k in rotulo for k in NAO_OBRIGATORIAS):
+            falhas_obrigatorias.append(rotulo)
     return ok
 
 
@@ -60,7 +65,10 @@ def main() -> None:
     ap.add_argument("--lotes", type=int, default=10)
     ap.add_argument("--B", type=int, default=5000, help="reamostragens do bootstrap_ic")
     ap.add_argument("--carb", action="store_true", help="inclui rodar_carb e bootstrap_carb (lento)")
+    ap.add_argument("--exportar-parcial", action="store_true",
+                    help="exporta mesmo se etapas obrigatórias falharem, gravando os arquivos com sufixo _PARCIAL e um aviso no LEIA-ME")
     a = ap.parse_args()
+    inicio = time.time()
 
     print(f"raiz: {RAIZ}\npython: {sys.executable}")
     if not (RAIZ / "Respostas").is_dir():
@@ -102,11 +110,34 @@ def main() -> None:
                 rodar(f"{c}/{t}: rodar_carb", [str(VAL / "rodar_carb.py"), "--corpus", c, "--tarefa", t])
                 rodar(f"{c}/{t}: bootstrap_carb", [str(VAL / "bootstrap_carb.py"), "--corpus", c, "--tarefa", t])
 
+    # Resultados desatualizados: CSV de métricas que NÃO foi regravado nesta execução (a etapa que o gera falhou,
+    # ou a pasta de respostas foi removida). Como Outputs/ não vai para o git, isso passaria despercebido.
+    for c in a.corpus:
+        metr = RAIZ / "Outputs" / "metricas" / c / f"{a.lotes}_batches"
+        velhos = [p.name for padrao in ("resultados_Respostas_*.csv", "contagem_triplas_Respostas_*.csv")
+                  for p in metr.glob(padrao) if p.stat().st_mtime < inicio - 2]
+        if velhos:
+            print(f"\n[{c}] CSV(s) NÃO regravados nesta execução (desatualizados): {', '.join(sorted(velhos))}")
+            falhas.append(f"{c}: resultados desatualizados ({len(velhos)} CSV)")
+            falhas_obrigatorias.append(f"{c}: resultados desatualizados ({len(velhos)} CSV)")
+
     if a.corpus:
-        # sem --corpus o exportar_excel usa os três corpora (bia, oiec_pt e oiec_pt_abs) com o que já estiver em Outputs/
-        extra = [] if set(a.corpus) == {"bia", "oiec_pt"} else ["--corpus", *a.corpus]
-        rodar("exportar_excel (valores numéricos)", [str(VAL / "exportar_excel.py"), *extra, "--lotes", str(a.lotes)])
-        rodar("gerar_planilha_comparativa (comparativo_extracoes)", [str(RAIZ / "gerar_planilha_comparativa.py"), "--todos", "--batch", str(a.lotes)])
+        parcial = bool(falhas_obrigatorias)
+        if parcial and not a.exportar_parcial:
+            print("\nEXPORTAÇÃO CANCELADA: há etapas obrigatórias com falha ou resultados desatualizados (lista abaixo).")
+            print("Corrija e rode de novo, ou use --exportar-parcial para exportar mesmo assim, marcado como PARCIAL.")
+        else:
+            # sem --corpus o exportar_excel usa os três corpora (bia, oiec_pt e oiec_pt_abs) com o que já estiver em Outputs/
+            extra = [] if set(a.corpus) == {"bia", "oiec_pt"} else ["--corpus", *a.corpus]
+            saida_num, saida_comp = [], []
+            if parcial:
+                aviso = "PARCIAL. Etapas com problema nesta execução: " + "; ".join(falhas_obrigatorias)
+                extra += ["--aviso", aviso]
+                saida_num = ["--saida", "Outputs/resultados_consolidados_PARCIAL.xlsx"]
+                saida_comp = ["--saida", "Outputs/comparativo_extracoes_PARCIAL.xlsx"]
+            rodar("exportar_excel (valores numéricos)", [str(VAL / "exportar_excel.py"), *extra, *saida_num, "--lotes", str(a.lotes)])
+            rodar("gerar_planilha_comparativa (comparativo_extracoes)",
+                  [str(RAIZ / "gerar_planilha_comparativa.py"), "--todos", "--batch", str(a.lotes), *saida_comp])
 
     print("\n" + "=" * 60)
     if falhas:
@@ -115,6 +146,8 @@ def main() -> None:
             print("  -", f)
     else:
         print("FEITO: todas as etapas terminaram sem erro.")
+    if falhas_obrigatorias:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

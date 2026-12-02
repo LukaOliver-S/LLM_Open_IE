@@ -110,7 +110,9 @@ def carregar(corpus: str, lotes: int, cob_min: float, ignorar: list) -> dict:
     if len(r):
         r["llm"] = r["modelo"].map(canon)
         r["cobertura"] = 1 - r["n_gold_sem_cobertura"] / r["n_frases_gold"]
-        r["completo"] = r["cobertura"] >= cob_min
+        # resposta com registros duplicados tem pontuação inválida (ver política em resultados.py), mesmo com boa cobertura
+        dup_ok = (r["n_registros_duplicados"].fillna(0) == 0) if "n_registros_duplicados" in r.columns else True
+        r["completo"] = (r["cobertura"] >= cob_min) & dup_ok
     d["resultados"] = r
 
     cont = []
@@ -375,11 +377,12 @@ def aba_indice(wb, qualitativas: list) -> None:
     wb.move_sheet(ws, offset=1 - wb.index(ws))
 
 
-def aba_leiame(wb, dados: dict, cob_min: float, lotes: int) -> None:
+def aba_leiame(wb, dados: dict, cob_min: float, lotes: int, aviso: str = "") -> None:
     ws = wb.active
     ws.title = "LEIA-ME"
     linhas = [
         ("Resultados consolidados: Open IE em português", "t"),
+        *([(f"ATENÇÃO: {aviso}", "w")] if aviso else []),
         (f"Gerado em {date.today().isoformat()} por scripts/Validacao/exportar_excel.py a partir dos CSVs de Outputs/. "
          f"Configuração: {lotes} lotes, métricas lexical e exata.", ""),
         ("", ""),
@@ -396,14 +399,15 @@ def aba_leiame(wb, dados: dict, cob_min: float, lotes: int) -> None:
         ("", ""),
         ("Regra de cobertura", "h"),
         (f"Nas abas F1 lexical e F1 exato, respostas que cobrem menos de {cob_min:.0%} das sentenças do gold ficam em branco, "
-         "porque o recall delas está subestimado por coleta incompleta. A aba Cobertura mostra o percentual de cada uma.", ""),
+         "porque o recall delas está subestimado por coleta incompleta. Respostas com registros duplicados também ficam em branco: a pontuação delas é inválida. "
+         "A aba Cobertura mostra o percentual de cada uma.", ""),
     ]
     excl = []
     for corpus, d in dados.items():
         r = d["resultados"]
         if len(r):
             for _, x in r[(~r["completo"]) & (~r["pasta"].isin(PASTAS_LOCAIS))].iterrows():
-                excl.append(f"{corpus} | {x['pasta']} | {x['modelo']} | cobertura {x['cobertura']:.1%}")
+                excl.append(f"{corpus} | {x['pasta']} | {x['modelo']} | cobertura {x['cobertura']:.1%} | registros duplicados {int(x.get('n_registros_duplicados', 0) or 0)}")
     linhas.append(("Arquivos abaixo da cobertura mínima:" if excl else "Todos os arquivos atingem a cobertura mínima.", "b"))
     linhas += [("  " + e, "") for e in excl]
     linhas += [
@@ -416,7 +420,8 @@ def aba_leiame(wb, dados: dict, cob_min: float, lotes: int) -> None:
     ]
     for i, (texto, tipo) in enumerate(linhas, start=1):
         c = ws.cell(row=i, column=1, value=texto)
-        c.font = Font(name=FONTE, size=14 if tipo == "t" else 11 if tipo in ("h", "b") else 10, bold=tipo in ("t", "h", "b"))
+        c.font = Font(name=FONTE, size=14 if tipo == "t" else 11 if tipo in ("h", "b", "w") else 10, bold=tipo in ("t", "h", "b", "w"),
+                      color="C0392B" if tipo == "w" else "000000")
         c.alignment = Alignment(wrap_text=True, vertical="top")
     ws.column_dimensions["A"].width = 130
 
@@ -429,6 +434,7 @@ def main() -> None:
     ap.add_argument("--saida", default="Outputs/resultados_consolidados.xlsx")
     ap.add_argument("--ignorar", nargs="*", default=["ExtrativoBIA"],
                     help="pastas de prompt a deixar de fora (padrão: BIA simples). Use --ignorar sem valores para incluir tudo.")
+    ap.add_argument("--aviso", default="", help="texto de aviso destacado no LEIA-ME (usado pelo rodar_tudo.py quando a execução foi parcial)")
     ap.add_argument("--com-qualitativo", action="store_true",
                     help="inclui também as abas qualitativas (corpus | prompt). Por padrão elas ficam no arquivo separado "
                          "comparativo_extracoes.xlsx, gerado por gerar_planilha_comparativa.py --todos")
@@ -436,7 +442,7 @@ def main() -> None:
 
     dados = {c: carregar(c, a.lotes, a.cobertura_minima, a.ignorar) for c in a.corpus}
     wb = Workbook()
-    aba_leiame(wb, dados, a.cobertura_minima, a.lotes)
+    aba_leiame(wb, dados, a.cobertura_minima, a.lotes, a.aviso)
     pivo(wb, "F1 lexical", dados, "f1_lexical", "0.0%", True, True)
     pivo(wb, "F1 exato", dados, "f1_exact", "0.0%", True, True)
     pivo(wb, "Cobertura", dados, "cobertura", "0%", False, False)
@@ -454,7 +460,7 @@ def main() -> None:
     if len(res):
         cols = ["corpus", "pasta", "modelo", "llm", "n_frases_gold", "n_frases_pred", "cobertura", "completo", "precisao_lexical",
                 "recall_lexical", "f1_lexical", "precisao_exact", "recall_exact", "f1_exact", "n_erros_parsing",
-                "n_pred_sem_match", "n_gold_sem_cobertura"]
+                "n_pred_sem_match", "n_triplas_sem_match", "n_registros_duplicados", "n_gold_sem_cobertura"]
         res = res[[c for c in cols if c in res.columns]].sort_values(["corpus", "pasta", "f1_lexical"], ascending=[True, True, False])
     aba_tabela(wb, "Resultados completos", res)
     aba_tabela(wb, "Bootstrap IC", todos("ic"))

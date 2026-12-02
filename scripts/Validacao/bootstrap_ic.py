@@ -71,25 +71,33 @@ def carregar_gold(caminho: str):
     return chaves, triplas
 
 
-def contadores_por_sentenca(chaves, gold, arquivo: Path, matcher) -> np.ndarray:
-    """Matriz (n_sentenças, 3) com vp, fp, fn por sentença do gold, espelhando o avaliador."""
+def contadores_por_sentenca(chaves, gold, arquivo: Path, matcher, com_extra: bool = False):
+    """Matriz (n_sentenças, 3) com vp, fp, fn por sentença do gold, espelhando a política do avaliador:
+    registro duplicado vale só o primeiro, e as triplas de registros cuja sentença não casa com o gold são
+    falsos positivos. Esses falsos positivos não pertencem a nenhuma sentença do gold, então, com com_extra=True,
+    a função devolve (matriz, fp_extra) e o chamador soma fp_extra a cada reamostragem (valor fixo, não reamostrado)."""
     pos = {k: i for i, k in enumerate(chaves)}
     m = np.zeros((len(chaves), 3), dtype=np.int64)
     cobertas = set()
+    fp_extra = 0
     objs = achatar_predicoes(RobustJSONLReader(arquivo).carregar().objetos)
     for item in objs:
         if not isinstance(item, dict):
             continue
         k = _normalizar_sentenca(item.get("sentence", ""))
+        triplas = extrair_triplas(item)
         if k not in pos:
-            continue                       # sentença que não existe no gold: o avaliador ignora
+            fp_extra += len(triplas)       # sentença que não casa com o gold: as triplas são falsos positivos
+            continue
+        if k in cobertas:
+            continue                       # registro duplicado: vale só o primeiro
         cobertas.add(k)
-        c = comparar_triplas(gold[k], extrair_triplas(item), matcher)
+        c = comparar_triplas(gold[k], triplas, matcher)
         m[pos[k]] += (c.vp, c.fp, c.fn)
     for k in chaves:
         if k not in cobertas:
             m[pos[k], 2] += len(gold[k])   # gold sem nenhuma resposta: penaliza o recall
-    return m
+    return (m, fp_extra) if com_extra else m
 
 
 def f1_de(soma: np.ndarray) -> np.ndarray:
@@ -111,11 +119,12 @@ def processar_corpus(corpus: str, lotes: int, B: int, seed: int, metrica: str, s
     base = Path(cfg["respostas"]) / f"{lotes}_batches"
 
     sistemas: Dict[str, np.ndarray] = {}
+    extras: Dict[str, int] = {}
     meta: Dict[str, dict] = {}
     for pasta in sorted(p for p in base.glob("Respostas*") if p.is_dir()):
         for arq in sorted(pasta.glob("*.jsonl")):
             nome = f"{pasta.name.replace('Respostas ', '')}|{arq.stem}"
-            sistemas[nome] = contadores_por_sentenca(chaves, gold, arq, matcher)
+            sistemas[nome], extras[nome] = contadores_por_sentenca(chaves, gold, arq, matcher, com_extra=True)
             meta[nome] = {"pasta": pasta.name.replace("Respostas ", ""), "modelo": arq.stem, "canon": canon(arq.stem)}
     if not sistemas:
         print(f"[{corpus}] nenhuma resposta em {base}")
@@ -123,8 +132,18 @@ def processar_corpus(corpus: str, lotes: int, B: int, seed: int, metrica: str, s
 
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, n, size=(B, n))                      # as MESMAS sentenças para todos os sistemas
-    boot_f1 = {k: f1_de(m[idx].sum(axis=1)) for k, m in sistemas.items()}   # (B,)
-    obs_f1 = {k: float(f1_de(m.sum(axis=0))) for k, m in sistemas.items()}
+    def _soma_boot(k, m):
+        s = m[idx].sum(axis=1).copy()
+        s[:, 1] += extras[k]
+        return s
+
+    def _soma_obs(k, m):
+        s = m.sum(axis=0).copy()
+        s[1] += extras[k]
+        return s
+
+    boot_f1 = {k: f1_de(_soma_boot(k, m)) for k, m in sistemas.items()}   # (B,)
+    obs_f1 = {k: float(f1_de(_soma_obs(k, m))) for k, m in sistemas.items()}
 
     linhas = []
     for k in sistemas:

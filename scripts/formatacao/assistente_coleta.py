@@ -127,11 +127,17 @@ def main() -> None:
         caminho_bruto.write_text(resposta, encoding="utf-8")
         print(f"Salvo: {caminho_bruto}")
 
-        reconstruir_arquivo_final(pasta_bruto, arquivos_lote, caminho_final)
+        try:
+            reconstruir_arquivo_final(pasta_bruto, arquivos_lote, caminho_final, forcar=args.forcar)
+        except FileExistsError as e:
+            raise SystemExit(f"\nRECUSADO: {e}\nO lote {n_lote} já está salvo em _bruto; rode o mesmo comando com --forcar.")
 
     # garante que o arquivo final existe/está atualizado mesmo se todos os
     # lotes já estavam prontos (o loop acima pode não ter reconstruído nada)
-    reconstruir_arquivo_final(pasta_bruto, arquivos_lote, caminho_final)
+    try:
+        reconstruir_arquivo_final(pasta_bruto, arquivos_lote, caminho_final, forcar=args.forcar)
+    except FileExistsError as e:
+        raise SystemExit(f"\nRECUSADO: {e}")
 
     print(f"\nConcluído. Arquivo final: {caminho_final}")
 

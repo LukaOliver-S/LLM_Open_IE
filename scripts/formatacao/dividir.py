@@ -24,6 +24,7 @@ def dividir_jsonl(caminho_entrada, num_partes, pasta_base='sentencas'):
         os.makedirs(pasta_saida, exist_ok=True)
 
         # Gera os novos arquivos
+        escritos = set()
         for i in range(num_partes):
             inicio = i * linhas_por_arquivo
             fim = inicio + linhas_por_arquivo
@@ -35,11 +36,19 @@ def dividir_jsonl(caminho_entrada, num_partes, pasta_base='sentencas'):
 
             # Cria o nome do arquivo de saída (ex: sentencas/10_sentencas/sentencas_parte_1.jsonl)
             nome_saida = os.path.join(pasta_saida, f"sentencas_parte_{i+1}.jsonl")
+            escritos.add(os.path.basename(nome_saida))
             
             with open(nome_saida, 'w', encoding='utf-8') as f_out:
                 f_out.writelines(pedaco)
                 
             print(f"Criado: {nome_saida} (contém {len(pedaco)} sentenças)")
+
+        # Remove lotes de uma divisão anterior que não fazem parte do conjunto esperado agora, para a coleta
+        # não pegar um lote velho por engano.
+        for antigo in sorted(os.listdir(pasta_saida)):
+            if antigo.startswith("sentencas_parte_") and antigo.endswith(".jsonl") and antigo not in escritos:
+                os.remove(os.path.join(pasta_saida, antigo))
+                print(f"Removido lote obsoleto: {antigo}")
             
     except FileNotFoundError:
         print(f"Erro: O arquivo '{caminho_entrada}' não foi encontrado.")

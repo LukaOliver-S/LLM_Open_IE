@@ -114,12 +114,30 @@ def escrever_protegido(caminho: Path, conteudo: str,
 
 
 
-def reconstruir_arquivo_final(pasta_bruto: Path, arquivos_lote: list[Path], caminho_final: Path) -> None:
-    """Concatena todos os lotes já coletados, na ordem certa, no arquivo final."""
+def reconstruir_arquivo_final(pasta_bruto: Path, arquivos_lote: list[Path], caminho_final: Path, forcar: bool = False) -> None:
+    """Concatena todos os lotes já coletados, na ordem certa, no arquivo final.
+
+    Proteção: se o arquivo final já existe e a reconstrução PERDERIA linhas que ele tem (por exemplo, correções feitas
+    com corrigir_jsonl.py, ou um lote recoletado que substitui o anterior), a função recusa e levanta FileExistsError.
+    Só acrescentar lotes novos (o arquivo antigo é subconjunto do novo) é sempre permitido. Com forcar=True a
+    sobrescrita é feita de qualquer jeito."""
     partes_texto = []
     for arquivo_lote in arquivos_lote:
         n_lote = int(arquivo_lote.stem.rsplit("_", 1)[1])
         caminho_bruto = pasta_bruto / f"parte_{n_lote}.txt"
         if caminho_bruto.exists():
             partes_texto.append(caminho_bruto.read_text(encoding="utf-8"))
-    caminho_final.write_text("\n".join(partes_texto), encoding="utf-8")
+    conteudo = "\n".join(partes_texto)
+
+    if caminho_final.exists() and not forcar:
+        atual = caminho_final.read_text(encoding="utf-8")
+        if atual != conteudo:
+            novas = {l.strip() for l in conteudo.splitlines() if l.strip()}
+            perdidas = [l for l in atual.splitlines() if l.strip() and l.strip() not in novas]
+            if perdidas:
+                raise FileExistsError(
+                    f"{caminho_final} perderia {len(perdidas)} linha(s) que existem hoje nele e não existem na reconstrução "
+                    f"a partir de _bruto (correção manual ou lote recoletado). Use --forcar para sobrescrever de propósito "
+                    f"e rode corrigir_jsonl.py depois."
+                )
+    caminho_final.write_text(conteudo, encoding="utf-8")

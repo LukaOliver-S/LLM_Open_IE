@@ -40,9 +40,12 @@ def main() -> None:
     ap.add_argument("--corpus", nargs="*", default=["bia", "oiec_pt", "oiec_pt_abs"])
     ap.add_argument("--lotes", type=int, default=10)
     ap.add_argument("--filtro", default="", help="só pastas cujo nome contém este texto (ex.: ExtrativoBIA)")
+    ap.add_argument("--ignorar", nargs="*", default=["ExtrativoBIA"],
+                    help="pastas de prompt a deixar de fora (padrão: BIA simples). Use --ignorar sem valores para incluir tudo.")
     a = ap.parse_args()
 
     total = 0
+    invalidos = 0
     for c in a.corpus:
         cfg = CORPORA[c]
         gold = [N(json.loads(l)["sentence"]) for l in Path(cfg["gold"]).read_text(encoding="utf-8").split("\n") if l.strip()]
@@ -55,22 +58,28 @@ def main() -> None:
                 if l.strip():
                     lote_de[N(json.loads(l)["sentence"])] = n_lote
         base = Path(cfg["respostas"]) / f"{a.lotes}_batches"
-        for pasta in sorted(p for p in base.glob("Respostas*") if p.is_dir() and a.filtro in p.name):
+        for pasta in sorted(p for p in base.glob("Respostas*") if p.is_dir() and a.filtro in p.name and p.name[10:] not in a.ignorar):
             for f in sorted(pasta.glob("*.jsonl")):
                 objs = achatar_predicoes(RobustJSONLReader(f).carregar().objetos)
                 chaves = [N(o.get("sentence", "")) for o in objs if isinstance(o, dict)]
                 cont = Counter(chaves)
-                dup = sum(v - 1 for v in cont.values() if v > 1)
+                dup = sum(v - 1 for k_, v in cont.items() if v > 1 and k_ in G)    # só sentenças do gold; registros sem texto não contam
                 falt = G - set(chaves)
                 fora = set(chaves) - G
                 if not (dup or falt or fora):
                     continue
                 lotes_falt = sorted({lote_de.get(s, "?") for s in falt})
                 alerta = "  <-- provável lote colado errado" if (dup >= 3 or len(falt) >= 3) else ""
+                if dup:
+                    alerta += "  <-- INVÁLIDO: registros duplicados"
+                    invalidos += 1
                 print(f"{c:11} {pasta.name[10:]:20} {f.stem:28} registros={len(chaves):3d} duplicadas={dup:3d} "
                       f"faltando={len(falt):3d} texto_alterado={len(fora):2d} lotes_sem_resposta={lotes_falt}{alerta}")
                 total += 1
     print(f"\n{total} arquivo(s) com alguma divergência." if total else "\nNenhuma divergência: todos os arquivos cobrem o gold.")
+    if invalidos:
+        print(f"{invalidos} arquivo(s) com registros duplicados: a pontuação deles está INVÁLIDA até corrigir (recolete o lote duplicado).")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

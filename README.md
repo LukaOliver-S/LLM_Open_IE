@@ -78,6 +78,24 @@ python scripts/formatacao/assistente_coleta.py --corpus bia --tarefa oiec       
 Because `--corpus` routes responses straight into `Respostas/<corpus>/`, collected files
 already land where the evaluation expects them — no manual moving needed.
 
+#### Scoring policy and safeguards
+
+These rules are enforced by `resultados.py` and mirrored by `bootstrap_ic.py` (regression tests in `tests/`, run with
+`python -m unittest discover -s tests -v`):
+
+- **Prediction sentence that does not match the gold**: its triples count as **false positives**, and the gold sentence it
+  should have matched counts as uncovered (recall penalty). Reported as `n_pred_sem_match` and `n_triplas_sem_match`.
+- **Duplicated prediction record** for a sentence already scored: only the first one counts. The number of ignored records goes
+  to `n_registros_duplicados`, and a response with duplicates is **invalid** for comparisons (blank in the Excel pivots).
+  `verificar_respostas.py` exits with an error when it finds duplicates.
+- **Duplicated sentence in the gold**: error. Matching is by sentence text, so a duplicate would overwrite triples.
+- **Evaluator failures** (a model file that cannot be scored) make `resultados.py` exit with an error instead of silently dropping the model.
+- **Collection**: `assistente_coleta.py` refuses to overwrite a final response file if rebuilding it from `_bruto/` would lose lines
+  that exist in it (manual fixes, or a re-collected batch). Use `--forcar` to overwrite on purpose, then run `corrigir_jsonl.py` again.
+- **`dividir.py`** removes batch files left over from a previous split with more parts.
+- **`rodar_tudo.py`** does not export when a required stage failed or when a metrics CSV was not rewritten in that run. It exits with
+  an error and prints the list. `--exportar-parcial` exports anyway, to files with the `_PARCIAL` suffix and a warning in the LEIA-ME.
+
 #### 2a. Checking and fixing collected responses
 
 Pasting chat output by hand causes two kinds of problems. Run these after collecting each model,
